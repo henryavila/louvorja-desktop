@@ -740,7 +740,8 @@ begin
   end
   else if (tipo = 'EXT') then
   begin
-    fmIndex.copiaArquivoParaSlides(param,DM.cdsSLIDE_MUSICA);
+    // fechaerro only when app was launched as file-association viewer
+    fmIndex.copiaArquivoParaSlides(param, DM.cdsSLIDE_MUSICA, fmIndex.externo);
     lbTempos.Items.Clear;
     DM.cdsSLIDE_MUSICA.First;
     while not DM.cdsSLIDE_MUSICA.Eof do

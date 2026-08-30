@@ -82,10 +82,7 @@ type
   private
     { Private declarations }
     tentativaConexao: Integer;
-    function IsAllowedExternalSljaUrl(const AUrl: string): Boolean;
-    function IsAllowedLocalSljaPath(const APath: string): Boolean;
     function ExternalCacheDir: string;
-    function CacheFileForUrl(const AUrl: string): string;
   public
     { Public declarations }
   end;
@@ -98,7 +95,7 @@ implementation
 {$R *.dfm}
 
 uses
-  fmMusica, fmMenu, System.IOUtils, System.Hash;
+  fmMusica, fmMenu, System.IOUtils, uOpenExternal;
 
 // ── Enumeração de interfaces de rede (iphlpapi) ─────────────────────────────
 
@@ -415,140 +412,11 @@ begin
     Result := Result + CHARS[Random(Length(CHARS)) + 1];
 end;
 
-function TfTransmitir.IsAllowedExternalSljaUrl(const AUrl: string): Boolean;
-var
-  s, host, pathPart: string;
-  p, octets: Integer;
-begin
-  Result := False;
-  s := Trim(AUrl);
-  if s = '' then
-    Exit;
-
-  // HTTPS only — avoids cleartext and most local-file tricks
-  if not s.StartsWith('https://', True) then
-    Exit;
-
-  Delete(s, 1, 8); // strip https://
-
-  // Reject credentials in URL (user:pass@host)
-  if Pos('@', s) > 0 then
-    Exit;
-
-  p := Pos('/', s);
-  if p > 0 then
-  begin
-    host := Copy(s, 1, p - 1);
-    pathPart := Copy(s, p, MaxInt);
-  end
-  else
-  begin
-    host := s;
-    pathPart := '';
-  end;
-
-  // Strip query/fragment from path before extension check
-  p := Pos('?', pathPart);
-  if p > 0 then
-    pathPart := Copy(pathPart, 1, p - 1);
-  p := Pos('#', pathPart);
-  if p > 0 then
-    pathPart := Copy(pathPart, 1, p - 1);
-
-  if not pathPart.ToLower.EndsWith('.slja') then
-    Exit;
-
-  // Strip port from host
-  p := Pos(':', host);
-  if p > 0 then
-    host := Copy(host, 1, p - 1);
-
-  host := LowerCase(Trim(host));
-  if (host = '') or (host = 'localhost') or (host = '::1') then
-    Exit;
-  if host.EndsWith('.local') then
-    Exit;
-
-  // Block loopback / link-local / RFC1918 literal hosts (SSRF)
-  if host.StartsWith('127.') or host.StartsWith('0.') or
-     host.StartsWith('10.') or host.StartsWith('192.168.') or
-     host.StartsWith('169.254.') then
-    Exit;
-
-  if host.StartsWith('172.') then
-  begin
-    // 172.16.0.0 – 172.31.255.255
-    Delete(host, 1, 4);
-    p := Pos('.', host);
-    if p > 0 then
-    begin
-      octets := StrToIntDef(Copy(host, 1, p - 1), -1);
-      if (octets >= 16) and (octets <= 31) then
-        Exit;
-    end;
-  end;
-
-  // Reject bracketed IPv6 literals (hostname CDN URLs only)
-  if (Length(host) > 0) and (host[1] = '[') then
-    Exit;
-
-  Result := True;
-end;
-
-function TfTransmitir.IsAllowedLocalSljaPath(const APath: string): Boolean;
-var
-  ext: string;
-  expanded: string;
-begin
-  Result := False;
-  expanded := Trim(APath);
-  if expanded = '' then
-    Exit;
-
-  // Strip optional file:/// prefix from browsers
-  if expanded.StartsWith('file:///', True) then
-    Delete(expanded, 1, 8)
-  else if expanded.StartsWith('file://', True) then
-    Delete(expanded, 1, 7);
-
-  expanded := StringReplace(expanded, '/', '\', [rfReplaceAll]);
-  expanded := ExpandFileName(expanded);
-
-  // Must be an absolute Windows path (C:\... or \\server\share\...)
-  if (Length(expanded) < 3) then
-    Exit;
-  if not (
-      ((expanded[2] = ':') and (expanded[3] = '\')) or
-      expanded.StartsWith('\\')
-     ) then
-    Exit;
-
-  // Block obvious traversal leftovers after ExpandFileName
-  if Pos('\..\', expanded) > 0 then
-    Exit;
-
-  ext := LowerCase(ExtractFileExt(expanded));
-  if (ext <> '.slja') and (ext <> '.lja') then
-    Exit;
-
-  if not FileExists(expanded) then
-    Exit;
-
-  Result := True;
-end;
-
 function TfTransmitir.ExternalCacheDir: string;
 begin
   Result := fmIndex.dir_temp + 'open_ext_cache\';
   if not DirectoryExists(Result) then
     ForceDirectories(Result);
-end;
-
-function TfTransmitir.CacheFileForUrl(const AUrl: string): string;
-begin
-  // Stable key so the same remote URL reuses the downloaded .slja
-  Result := ExternalCacheDir +
-    LowerCase(THashMD5.GetHashString(AUrl)) + '.slja';
 end;
 
 procedure TfTransmitir.IdHTTPServer1CommandGet(AContext: TIdContext;
@@ -576,6 +444,16 @@ var
   externalPath: string;
   forceRefresh: Boolean;
   openSource: string;
+  normalizedPath: string;
+  pathError: string;
+  expectedToken: string;
+  openOk: Boolean;
+  openErr: string;
+  destFile: string;
+  partFile: string;
+  dlErr: string;
+  dlResult: TOpenExtDownloadResult;
+  useCache: Boolean;
 begin
   // Allow cross-origin requests from web applications
   AResponseInfo.CustomHeaders.Values['Access-Control-Allow-Origin'] := '*';
@@ -960,23 +838,41 @@ begin
     // API: Open an external LouvorJA presentation (.slja / .lja)
     // Modes:
     //   1) Local file (no download) — localhost only:
-    //      GET /api/open-external?path=C:\folder\song.slja
+    //      GET /api/open-external?path=C:\folder\song.slja&token=...
     //   2) Remote HTTPS URL with disk cache:
-    //      GET /api/open-external?url=https://cdn.example.com/song.slja
+    //      GET /api/open-external?url=https://cdn.example.com/song.slja&token=...
     //      Optional: &refresh=1 to force re-download
-    // LAN requests require ?token= (same as other /api/*)
+    // Token is ALWAYS required (including localhost) to prevent browser CSRF.
+    // path= and url= are mutually exclusive. Encode path/url in the query string.
     if arq = '/api/open-external' then
     begin
+      expectedToken := fmIndex.lerParam('Servidor', 'Token', '');
+      if (expectedToken = '') or
+         (ARequestInfo.Params.Values['token'] <> expectedToken) then
+      begin
+        AResponseInfo.ResponseNo := 401;
+        AResponseInfo.ContentText :=
+          '{"status":"error","message":"Invalid token","code":"INVALID_TOKEN"}';
+        Exit;
+      end;
+
       externalPath := Trim(ARequestInfo.Params.Values['path']);
       externalUrl := Trim(ARequestInfo.Params.Values['url']);
       forceRefresh :=
         (ARequestInfo.Params.Values['refresh'] = '1') or
         SameText(ARequestInfo.Params.Values['refresh'], 'true');
 
+      if (externalPath <> '') and (externalUrl <> '') then
+      begin
+        AResponseInfo.ResponseNo := 400;
+        AResponseInfo.ContentText :=
+          '{"status":"error","message":"Pass only path= or only url=, not both","code":"AMBIGUOUS_PARAMS"}';
+        Exit;
+      end;
+
       // --- Mode 1: local path (never download) ---
       if externalPath <> '' then
       begin
-        // Opening arbitrary local files from the LAN would be dangerous
         if not isLocalRequest then
         begin
           AResponseInfo.ResponseNo := 403;
@@ -985,32 +881,46 @@ begin
           Exit;
         end;
 
-        if not IsAllowedLocalSljaPath(externalPath) then
+        if not IsAllowedLocalPresentationPath(externalPath, normalizedPath, pathError) then
         begin
           AResponseInfo.ResponseNo := 400;
+          if pathError = '' then
+            pathError := 'INVALID_PATH';
           AResponseInfo.ContentText :=
-            '{"status":"error","message":"Invalid or missing local .slja/.lja path","code":"INVALID_PATH"}';
+            '{"status":"error","message":"Invalid or missing local .slja/.lja path","code":"' +
+            pathError + '"}';
           Exit;
         end;
 
-        // Normalize for processaArquivo (strip file://, expand)
-        if externalPath.StartsWith('file:///', True) then
-          Delete(externalPath, 1, 8)
-        else if externalPath.StartsWith('file://', True) then
-          Delete(externalPath, 1, 7);
-        externalPath := StringReplace(externalPath, '/', '\', [rfReplaceAll]);
-        externalPath := ExpandFileName(externalPath);
-
-        TThread.Queue(nil,
+        openOk := False;
+        openErr := '';
+        TThread.Synchronize(nil,
           procedure
           begin
-            if Assigned(fmIndex) then
-              fmIndex.processaArquivo(externalPath);
+            try
+              if Assigned(fmIndex) then
+              begin
+                fmIndex.processaArquivo(normalizedPath);
+                openOk := True;
+              end
+              else
+                openErr := 'App not ready';
+            except
+              on E: Exception do
+                openErr := E.Message;
+            end;
           end
         );
 
-        AResponseInfo.ContentText :=
-          '{"status":"ok","action":"open-external","source":"local"}';
+        if openOk then
+          AResponseInfo.ContentText :=
+            '{"status":"ok","action":"open-external","source":"local"}'
+        else
+        begin
+          AResponseInfo.ResponseNo := 500;
+          AResponseInfo.ContentText :=
+            '{"status":"error","message":"Failed to open local presentation","code":"OPEN_FAILED"}';
+        end;
         Exit;
       end;
 
@@ -1019,89 +929,96 @@ begin
       begin
         AResponseInfo.ResponseNo := 400;
         AResponseInfo.ContentText :=
-          '{"status":"error","message":"Missing url or path. Usage: /api/open-external?url=https://.../file.slja OR /api/open-external?path=C:\\file.slja","code":"MISSING_URL"}';
+          '{"status":"error","message":"Missing url or path. Usage: /api/open-external?url=https%3A%2F%2F...%2Ffile.slja&token=... OR path=C%3A%5Cfile.slja&token=...","code":"MISSING_PARAM"}';
         Exit;
       end;
 
-      if not IsAllowedExternalSljaUrl(externalUrl) then
+      if not IsAllowedExternalPresentationUrl(externalUrl) then
       begin
         AResponseInfo.ResponseNo := 400;
         AResponseInfo.ContentText :=
-          '{"status":"error","message":"Invalid or disallowed url. Only HTTPS URLs ending in .slja from public hosts are accepted","code":"INVALID_URL"}';
+          '{"status":"error","message":"Invalid or disallowed url. Only HTTPS URLs ending in .slja/.lja from public hostnames are accepted","code":"INVALID_URL"}';
         Exit;
       end;
 
-      if (not forceRefresh) and FileExists(CacheFileForUrl(externalUrl)) then
+      destFile := CachePathForExternalUrl(ExternalCacheDir, externalUrl);
+      partFile := destFile + '.' + IntToStr(GetCurrentThreadId) + '.part';
+      useCache := (not forceRefresh) and FileExists(destFile) and
+        ValidateDownloadedPresentation(destFile, externalUrl);
+
+      if useCache then
         openSource := 'cache'
       else
+      begin
         openSource := 'download';
-
-      TThread.Queue(nil,
-        procedure
-        const
-          MaxBytes = 50 * 1024 * 1024; // 50 MB
-        var
-          dest: string;
-          tmp: string;
-          ok: Boolean;
-          size: Int64;
-          useCache: Boolean;
-        begin
-          if not Assigned(fmIndex) then
-            Exit;
-
-          dest := CacheFileForUrl(externalUrl);
-          useCache := (not forceRefresh) and FileExists(dest);
-
-          if useCache then
+        AcquireOpenExtCacheLock.Enter;
+        try
+          // Another request may have filled the cache while we waited
+          if (not forceRefresh) and FileExists(destFile) and
+            ValidateDownloadedPresentation(destFile, externalUrl) then
+            openSource := 'cache'
+          else
           begin
-            fmIndex.processaArquivo(dest);
-            Exit;
-          end;
-
-          // Download to a temp name, then replace cache atomically when valid
-          tmp := dest + '.part';
-          if FileExists(tmp) then
-            DeleteFile(tmp);
-
-          ok := False;
-          try
-            ok := fmIndex.DownloadArquivo(externalUrl, tmp);
-          except
-            ok := False;
-          end;
-
-          if ok and FileExists(tmp) then
-          begin
-            try
-              size := TFile.GetSize(tmp);
-            except
-              size := -1;
-            end;
-
-            if (size <= 0) or (size > MaxBytes) then
+            if FileExists(partFile) then
+              DeleteFile(partFile);
+            dlResult := DownloadHttpsPresentation(externalUrl, partFile, dlErr);
+            if dlResult <> odrOk then
             begin
-              DeleteFile(tmp);
+              if FileExists(partFile) then
+                DeleteFile(partFile);
+              AResponseInfo.ResponseNo := 502;
+              if dlErr = '' then
+                dlErr := 'DOWNLOAD_FAILED';
+              AResponseInfo.ContentText :=
+                '{"status":"error","message":"Download failed","code":"' + dlErr + '"}';
               Exit;
             end;
-
-            if FileExists(dest) then
-              DeleteFile(dest);
-            if RenameFile(tmp, dest) then
-              fmIndex.processaArquivo(dest)
-            else
+            if FileExists(destFile) then
+              DeleteFile(destFile);
+            if not RenameFile(partFile, destFile) then
             begin
-              // Fallback if rename fails (file locked): open the .part copy
-              fmIndex.processaArquivo(tmp);
+              if FileExists(partFile) then
+                DeleteFile(partFile);
+              AResponseInfo.ResponseNo := 500;
+              AResponseInfo.ContentText :=
+                '{"status":"error","message":"Failed to store download cache","code":"CACHE_ERROR"}';
+              Exit;
             end;
-          end
-          else if FileExists(tmp) then
-            DeleteFile(tmp);
+          end;
+        finally
+          AcquireOpenExtCacheLock.Leave;
+        end;
+      end;
+
+      openOk := False;
+      openErr := '';
+      TThread.Synchronize(nil,
+        procedure
+        begin
+          try
+            if Assigned(fmIndex) then
+            begin
+              fmIndex.processaArquivo(destFile);
+              openOk := True;
+            end
+            else
+              openErr := 'App not ready';
+          except
+            on E: Exception do
+              openErr := E.Message;
+          end;
         end
       );
 
-      AResponseInfo.ContentText :=
-        '{"status":"ok","action":"open-external","source":"' + openSource + '"}';
+      if openOk then
+        AResponseInfo.ContentText :=
+          '{"status":"ok","action":"open-external","source":"' + openSource + '"}'
+      else
+      begin
+        AResponseInfo.ResponseNo := 500;
+        AResponseInfo.ContentText :=
+          '{"status":"error","message":"Failed to open downloaded presentation","code":"OPEN_FAILED"}';
+      end;
       Exit;
     end;
   end;

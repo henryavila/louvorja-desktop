@@ -40,7 +40,8 @@ uses
   fmMonitorMenuMusicas in 'fmMonitorMenuMusicas.pas' {fMonitorMenuMusicas},
   fmIdentificaMonitores in 'fmIdentificaMonitores.pas' {fIdentificaMonitores},
   fmCopiaLiturgiaDia in 'fmCopiaLiturgiaDia.pas',
-  uInstanciaUnica in 'uInstanciaUnica.pas';
+  uInstanciaUnica in 'uInstanciaUnica.pas',
+  uOpenExternal in 'uOpenExternal.pas';
 
 {$R *.res}
 

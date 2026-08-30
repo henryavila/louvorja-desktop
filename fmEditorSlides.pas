@@ -202,7 +202,7 @@ implementation
 
 {$R *.dfm}
 
-uses dmComponentes, fmMenu;
+uses dmComponentes, fmMenu, uOpenExternal;
 
 procedure TfEditorSlides.acaoPauseplay(liga: Boolean);
 begin
@@ -1504,7 +1504,6 @@ procedure TfEditorSlides.Text2CDS;
 var
   arquivo: string;
   arquivo_tmp: TStringList;
-  ZipFile: TZipFile;
   dir_t: string;
 begin
   DM.cdsSLIDE_MUSICA2.EmptyDataSet;
@@ -1545,18 +1544,11 @@ begin
 
     param.Values['arquivo_temp'] := arquivo;
   end
-  else if (ExtractFileExt(arquivo) = '.slja') then
+  else if (LowerCase(ExtractFileExt(arquivo)) = '.slja') then
   begin
-    ZipFile := TZipFile.Create;
-    try
-      dir_t := fmIndex.dir_temp+'~edit_'+FormatDateTime('yyyymmddHHMMSSZZZ', now());
-      ZipFile.Open(arquivo, zmRead);
-      ZipFile.ExtractAll(dir_t);
-      ZipFile.Close;
-      arquivo := dir_t+'\slides.lja';
-    finally
-      ZipFile.Free;
-    end;
+    dir_t := fmIndex.dir_temp+'~edit_'+FormatDateTime('yyyymmddHHMMSSZZZ', now());
+    SafeExtractSlja(arquivo, dir_t);
+    arquivo := dir_t+'\slides.lja';
   end;
 
   lbTempos.items.Clear;

@@ -249,6 +249,7 @@
         </DCCReference>
         <DCCReference Include="fmCopiaLiturgiaDia.pas"/>
         <DCCReference Include="uInstanciaUnica.pas"/>
+        <DCCReference Include="uOpenExternal.pas"/>
         <BuildConfiguration Include="Release">
             <Key>Cfg_2</Key>
             <CfgParent>Base</CfgParent>

@@ -309,7 +309,11 @@ begin
   if externo then
   begin
     //**SE ARQUIVO EXTERNO, ABRE ARQUIVO****************************************
-    fmIndex.processaArquivo(ParamStr(1));
+    try
+      fmIndex.processaArquivo(ParamStr(1));
+    except
+      // processaArquivo already showed MessageBox
+    end;
     fIniciando.Visible := False;
   end
   else

@@ -2277,7 +2277,7 @@ uses
   fmMonitorPainelDinamico, fmMonitorCronometro,
   fmMonitorSorteio, fmMonitorCronometroCulto, fmMonitorBibliaBusca,
   fmMonitorBiblia, fmMonitorMenuMusicas, fmIdentificaMonitores,
-  fmCopiaLiturgiaDia, uInstanciaUnica;
+  fmCopiaLiturgiaDia, uInstanciaUnica, uOpenExternal;
 
 {$R *.dfm}
 
@@ -3579,11 +3579,17 @@ begin
   if url <> '' then
   begin
     gravaLog('Abrindo arquivo: '+url);
-    ext := (ExtractFileExt(url));
+    ext := LowerCase(ExtractFileExt(url));
     if externo
       then ShellExecute(handle, nil, PChar(url), nil, nil, SW_MAXIMIZE)
-    else if (ext = '.slja') or (ext = '.lja')
-      then processaArquivo(url)
+    else if (ext = '.slja') or (ext = '.lja') then
+    begin
+      try
+        processaArquivo(url);
+      except
+        // processaArquivo already showed MessageBox
+      end;
+    end
     else if (ckPlayerAudio.Checked)
       and ((ext = '.mp3') or (ext = '.wma') or (ext = '.wav')) then
     begin
@@ -7758,7 +7764,6 @@ var
   letra_ok: string;
   i,l,n: integer;
   uc: string;
-  ZipFile: TZipFile;
   dir_t: string;
   str: string;
   nr,c: Integer;
@@ -7783,18 +7788,11 @@ begin
 
     if (arquivo <> '') then
     begin
-      if (ExtractFileExt(arquivo) = '.slja') then
+      if (LowerCase(ExtractFileExt(arquivo)) = '.slja') then
       begin
-        ZipFile := TZipFile.Create;
-        try
-          dir_t := fmIndex.dir_temp+'~edit_'+FormatDateTime('yyyymmddHHMMSSZZZ', now());
-          ZipFile.Open(arquivo, zmRead);
-          ZipFile.ExtractAll(dir_t);
-          ZipFile.Close;
-          arquivo := dir_t+'\slides.lja';
-        finally
-          ZipFile.Free;
-        end;
+        dir_t := fmIndex.dir_temp+'~edit_'+FormatDateTime('yyyymmddHHMMSSZZZ', now());
+        SafeExtractSlja(arquivo, dir_t);
+        arquivo := dir_t+'\slides.lja';
       end;
       copiaArquivoParaSlides(arquivo,DM.cdsSLIDE_MUSICA2,false,lbTempos);
     end
@@ -13433,21 +13431,26 @@ procedure TfmIndex.processaArquivo(arq: string);
 var
   ext: string;
   audio: Boolean;
-  ZipFile: TZipFile;
   dir_t: string;
 begin
-  ext := (ExtractFileExt(arq));
+  ext := LowerCase(ExtractFileExt(arq));
   if (ext = '.slja') then
   begin
-    ZipFile := TZipFile.Create;
+    dir_t := dir_temp+'~read_'+FormatDateTime('yyyymmddHHMMSSZZZ', now());
     try
-      dir_t := dir_temp+'~read_'+FormatDateTime('yyyymmddHHMMSSZZZ', now());
-      ZipFile.Open(arq, zmRead);
-      ZipFile.ExtractAll(dir_t);
-      ZipFile.Close;
+      SafeExtractSlja(arq, dir_t);
       arq := dir_t+'\slides.lja';
-    finally
-      ZipFile.Free;
+      if not FileExists(arq) then
+        raise Exception.Create('slides.lja não encontrado após extrair .slja');
+    except
+      on E: Exception do
+      begin
+        Application.MessageBox(PChar('Falha ao abrir .slja: '+E.Message), TITULO,
+          mb_ok+mb_iconerror);
+        if externo then
+          DM.tmrSair.Enabled := True;
+        raise;
+      end;
     end;
     audio := (lerParam('Geral', 'audio', '1', ExtractFileName(arq), ExtractFilePath(arq)) = '1');
     abreLetraMusica('EXT',arq,-1,audio);
@@ -13461,9 +13464,10 @@ begin
   else
   begin
     Application.MessageBox(PChar('Arquivo "'+arq+'" inválido!'),TITULO,mb_ok+mb_iconerror);
-    DM.tmrSair.Enabled := True;
+    // Only quit when launched as a single-file viewer (file association)
+    if externo then
+      DM.tmrSair.Enabled := True;
   end;
-//  showmessage(ext);
 end;
 
 procedure TfmIndex.RichEdit1Exit(Sender: TObject);
